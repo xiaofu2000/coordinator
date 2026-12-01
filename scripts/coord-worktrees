@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# coord-worktrees：coordinator skill 用的分支/工作树小工具
+# 工作树统一放在 <主仓库>/.claude/worktrees/<任务>-<子任务>，分支统一叫 coord/<任务>-<子任务>
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+用法:
+  coord-worktrees create  <任务简称> <子任务简称>... [--base <提交>]
+      从 <提交>（默认 HEAD）给每个子任务建分支 coord/<任务>-<子任务> 和工作树，最多 4 个
+  coord-worktrees check   <任务简称> --base <提交>
+      交付检查：每个子分支相对 <提交> 有几次提交（必须正好 1 次）、工作树里有没有没提交的改动
+  coord-worktrees squash  <任务简称> <子任务简称> --base <提交> (-F <信息文件> | -m <信息>)
+      在子任务的工作树里把 <提交> 之后的多次提交压成 1 次，用给定的提交信息
+  coord-worktrees land    <任务简称> <子任务简称>
+      把子分支（必须正好 1 次提交）变基到主目录当前分支的最新提交上，再 --ff-only 快进合并，
+      不产生合并提交；变基有冲突时停下，提示去工作树里解决
+  coord-worktrees cleanup <任务简称>
+      删掉这个任务的所有工作树，再用 git branch -d 删掉已合并的子分支（不会强删）
+  coord-worktrees list    [任务简称]
+      列出工作树和 coord/* 分支
+
+退出码：0 正常；1 检查/清理发现问题（看输出）；2 用法错误或命令没跑成
+EOF
+}
+
+die() { echo "错误: $*" >&2; exit 2; }
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+git rev-parse --show-toplevel >/dev/null 2>&1 || die "当前目录不在 git 仓库里"
+# 总是以主工作树为根，哪怕是在某个子工作树里调用
+ROOT=$(git worktree list --porcelain | head -n1 | sed 's/^worktree //')
+G() { git -C "$ROOT" "$@"; }
+
+branches_of() { # 列出某任务的所有子分支
+  G for-each-ref --format='%(refname:short)' "refs/heads/coord/$1-*"
+}
+
+worktree_of() { # 找出检出某分支的工作树路径
+  G worktree list --porcelain | awk -v b="refs/heads/$1" '
+    /^worktree /{p=substr($0,10)}
+    /^branch /{if (substr($0,8)==b) print p}'
+}
+
+cmd_create() {
+  local task="${1:-}"; shift || true
+  [[ -n "$task" ]] || die "缺少任务简称"
+  valid_name "$task" || die "任务简称只能用字母、数字、. _ -：$task"
+  local base="HEAD" subs=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base) base="${2:-}"; [[ -n "$base" ]] || die "--base 后面要跟提交"; shift 2 ;;
+      *) subs+=("$1"); shift ;;
+    esac
+  done
+  [[ ${#subs[@]} -ge 1 ]] || die "至少要一个子任务简称"
+  [[ ${#subs[@]} -le 4 ]] || die "最多 4 个子任务，现在是 ${#subs[@]} 个"
+  local sha; sha=$(G rev-parse --verify --quiet "$base^{commit}") || die "找不到提交：$base"
+
+  # 先全部检查一遍，有一个不行就一个都不建
+  local s b p
+  for s in "${subs[@]}"; do
+    valid_name "$s" || die "子任务简称只能用字母、数字、. _ -：$s"
+    b="coord/$task-$s"; p="$ROOT/.claude/worktrees/$task-$s"
+    G show-ref --verify --quiet "refs/heads/$b" && die "分支已存在：$b"
+    [[ -e "$p" ]] && die "目录已存在：$p"
+  done
+
+  # 工作树目录只在本地忽略，不改 .gitignore
+  local excl; excl="$(G rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  mkdir -p "$(dirname "$excl")"; touch "$excl"
+  grep -qxF '.claude/worktrees/' "$excl" || echo '.claude/worktrees/' >> "$excl"
+
+  echo "起点：$sha"
+  for s in "${subs[@]}"; do
+    b="coord/$task-$s"; p="$ROOT/.claude/worktrees/$task-$s"
+    G worktree add --quiet -b "$b" "$p" "$sha"
+    printf '已建  %-30s  %s\n' "$b" "$p"
+  done
+}
+
+cmd_check() {
+  local task="${1:-}"; shift || true
+  [[ -n "$task" ]] || die "缺少任务简称"
+  local base=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base) base="${2:-}"; shift 2 ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+  [[ -n "$base" ]] || die "check 必须给 --base <起点提交>"
+  G rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "找不到提交：$base"
+
+  local bad=0 found=0 b p n dirty
+  while IFS= read -r b; do
+    [[ -n "$b" ]] || continue
+    found=1
+    # 已经 land 进当前分支的子分支：只报「已合入」，不再数提交
+    if [[ $(G rev-list --count "$base..$b") -gt 0 ]] && G merge-base --is-ancestor "$b" HEAD; then
+      printf '%-30s  提交 %-3s  %s\n' "$b" "-" "已合入"
+      continue
+    fi
+    # 只数还不在当前分支里的提交（变基到最新当前分支后，也不会把别的子任务算进来）
+    n=$(G rev-list --count "$b" "^$base" "^HEAD")
+    p=$(worktree_of "$b")
+    if [[ -n "$p" && -d "$p" ]]; then
+      dirty=$(git -C "$p" status --porcelain | wc -l | tr -d ' ')
+    else
+      dirty="(没有工作树)"
+    fi
+    local flag="OK"
+    if [[ "$n" == 0 ]]; then flag="没有提交"; bad=1; fi
+    if [[ "$n" -gt 1 ]]; then flag="提交了 $n 次，要压成 1 次（squash）"; bad=1; fi
+    if [[ "$dirty" != 0 && "$dirty" != "(没有工作树)" ]]; then flag="有 $dirty 个文件没提交"; bad=1; fi
+    printf '%-30s  提交 %-3s  %s\n' "$b" "$n" "$flag"
+  done < <(branches_of "$task")
+  [[ $found == 1 ]] || die "没有找到 coord/$task-* 分支"
+  return $bad
+}
+
+cmd_cleanup() {
+  local task="${1:-}"
+  [[ -n "$task" ]] || die "缺少任务简称"
+  local bad=0 found=0 b p
+  while IFS= read -r b; do
+    [[ -n "$b" ]] || continue
+    found=1
+    # 没合并进当前分支的，工作树和分支都留着
+    if ! G merge-base --is-ancestor "$b" HEAD; then
+      echo "没删：${b}（还有没合并进当前分支的提交，工作树和分支都保留，先查清楚）"; bad=1; continue
+    fi
+    p=$(worktree_of "$b")
+    if [[ -n "$p" ]]; then
+      if ! G worktree remove "$p"; then
+        echo "没删：${p}（里面可能有没提交的改动，先去看看）"; bad=1; continue
+      fi
+      echo "已删工作树：$p"
+    fi
+    if G branch -d "$b" >/dev/null 2>&1; then
+      echo "已删分支：$b"
+    else
+      echo "没删分支：${b}（还有没合并进当前分支的提交，不要强删，先查清楚）"; bad=1
+    fi
+  done < <(branches_of "$task")
+  G worktree prune
+  [[ $found == 1 ]] || echo "没有找到 coord/$task-* 分支，只做了 prune"
+  return $bad
+}
+
+sub_branch() { # <任务> <子任务> → 分支名，并检查分支存在
+  local task="${1:-}" sub="${2:-}"
+  [[ -n "$task" && -n "$sub" ]] || die "缺少任务简称或子任务简称"
+  local b="coord/$task-$sub"
+  G show-ref --verify --quiet "refs/heads/$b" || die "找不到分支：$b"
+  echo "$b"
+}
+
+clean_worktree_of() { # 子分支的工作树路径；没有工作树或有没提交的改动就报错
+  local b="$1" p
+  p=$(worktree_of "$b")
+  [[ -n "$p" && -d "$p" ]] || die "$b 没有工作树（已被清理？）"
+  [[ -z "$(git -C "$p" status --porcelain)" ]] || die "$p 里有没提交的改动，先让子 agent 提交或自己处理"
+  echo "$p"
+}
+
+cmd_squash() {
+  local task="${1:-}" sub="${2:-}"; shift 2 || die "缺少任务简称或子任务简称"
+  local base="" msgfile="" msg=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base) base="${2:-}"; shift 2 ;;
+      -F) msgfile="${2:-}"; shift 2 ;;
+      -m) msg="${2:-}"; shift 2 ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+  [[ -n "$base" ]] || die "squash 必须给 --base <起点提交>"
+  [[ -n "$msgfile" || -n "$msg" ]] || die "squash 必须用 -F <信息文件> 或 -m <信息> 给出合并后的提交信息"
+  local b p n
+  b=$(sub_branch "$task" "$sub")
+  p=$(clean_worktree_of "$b")
+  G rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "找不到提交：$base"
+  G merge-base --is-ancestor "$base" "$b" || die "$base 不是 $b 的祖先，--base 给错了？"
+  n=$(G rev-list --count "$base..$b")
+  [[ "$n" -gt 0 ]] || die "$b 相对 $base 没有提交"
+  if [[ "$n" -eq 1 ]]; then echo "$b 已经只有 1 次提交，不用压"; return 0; fi
+  git -C "$p" reset --quiet --soft "$base"
+  if [[ -n "$msgfile" ]]; then
+    git -C "$p" commit --quiet -F "$msgfile"
+  else
+    git -C "$p" commit --quiet -m "$msg"
+  fi
+  echo "已把 $b 的 $n 次提交压成 1 次：$(git -C "$p" log -1 --format='%h %s')"
+}
+
+cmd_land() {
+  local task="${1:-}" sub="${2:-}"
+  local b p cur n
+  b=$(sub_branch "$task" "$sub")
+  p=$(clean_worktree_of "$b")
+  cur=$(G symbolic-ref --quiet --short HEAD) || die "主目录不在任何分支上（detached HEAD）"
+  n=$(G rev-list --count "HEAD..$b")
+  if [[ "$n" -eq 0 ]]; then echo "$b 已经在 $cur 里了"; return 0; fi
+  [[ "$n" -eq 1 ]] || die "$b 有 $n 次提交不在 $cur 里，先用 squash 压成 1 次"
+  if ! G merge-base --is-ancestor HEAD "$b"; then
+    if ! git -C "$p" rebase --quiet "$cur"; then
+      cat <<MSG
+变基冲突：$b 变基到 $cur 时有冲突，已停在工作树 $p 里。
+  先看懂两边意图再解决，然后：git -C "$p" add <文件> && git -C "$p" rebase --continue
+  放弃这次变基：git -C "$p" rebase --abort
+解决完重跑：coord-worktrees land $task $sub
+MSG
+      return 1
+    fi
+  fi
+  if ! G merge --ff-only --quiet "$b"; then
+    echo "快进合并失败：主目录可能有会被覆盖的未提交改动，先看 git status"; return 1
+  fi
+  echo "已合入 ${cur}（快进，无合并提交）：$(G log -1 --format='%h %s')"
+}
+
+cmd_list() {
+  G worktree list
+  echo "---"
+  if [[ -n "${1:-}" ]]; then branches_of "$1"; else G branch --list 'coord/*'; fi
+}
+
+case "${1:-}" in
+  create)  shift; cmd_create "$@" ;;
+  check)   shift; cmd_check "$@" ;;
+  squash)  shift; cmd_squash "$@" ;;
+  land)    shift; cmd_land "$@" ;;
+  cleanup) shift; cmd_cleanup "$@" ;;
+  list)    shift; cmd_list "$@" ;;
+  -h|--help|help|"") usage ;;
+  *) usage; exit 2 ;;
+esac
